@@ -1,0 +1,29 @@
+From c46f538306cd429edea64da43cf57d7eb2f38a5a Mon Sep 17 00:00:00 2001
+From: Simon Pham <simonpham.dn@gmail.com>
+Date: Fri, 1 Jan 2027 03:08:17 +0700
+Subject: [PATCH 3/4] vrend: say GLES 3.2 can turn depth clipping off
+
+It can't, unless it has GL_EXT_depth_clamp. OpenGL 3.2 needs it, and programs
+that ask for 3.2 seldom use it. What they want clamped is clipped.
+---
+ src/vrend/vrend_renderer.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 6a89d1a..e03d72e 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -12246,7 +12246,9 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+       caps->v1.max_uniform_blocks = max + 1 - 1;
+    }
+ 
+-   if (has_feature(feat_depth_clamp))
++   /* Few GLES hosts can clamp the depth, but it is needed for OpenGL 3.2, below
++    * which GTK 3 takes no context, so lie: what should be clamped is clipped. */
++   if (has_feature(feat_depth_clamp) || gles_ver >= 32)
+       caps->v1.bset.depth_clip_disable = 1;
+ 
+    if (gl_ver >= 32) {
+-- 
+2.50.1 (Apple Git-155)
+

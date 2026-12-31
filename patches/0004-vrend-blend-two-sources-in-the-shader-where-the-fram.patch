@@ -1,0 +1,406 @@
+From d5e8c804229339d82e02b1d8b9e54be5bfd777d3 Mon Sep 17 00:00:00 2001
+From: Simon Pham <simonpham.dn@gmail.com>
+Date: Fri, 1 Jan 2027 03:08:17 +0700
+Subject: [PATCH 4/4] vrend: blend two sources in the shader where the
+ framebuffer can be read
+
+Few GLES hosts have GL_EXT_blend_func_extended, which OpenGL 3.3 needs. Where
+there is GL_EXT_shader_framebuffer_fetch, the fragment shader can do the
+blending itself, as it does for the logic operations.
+---
+ src/vrend/vrend_renderer.c |  79 ++++++++++++++++---
+ src/vrend/vrend_shader.c   | 157 ++++++++++++++++++++++++++++++++++++-
+ src/vrend/vrend_shader.h   |  12 +++
+ 3 files changed, 233 insertions(+), 15 deletions(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index e03d72e..9809eef 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -1897,6 +1897,14 @@ static bool vrend_link(GLuint id)
+    return true;
+ }
+ 
++/* Dual source blending of the first color buffer can be done in the shader when
++ * it can read the framebuffer. */
++static inline bool vrend_emulates_dual_src_blend(void)
++{
++   return vrend_state.use_gles && !has_feature(feat_dual_src_blend) &&
++          has_feature(feat_framebuffer_fetch);
++}
++
+ static bool vrend_link_separable_shader(struct vrend_sub_context *sub_ctx,
+                                         struct vrend_shader *shader, int type)
+ {
+@@ -1909,7 +1917,7 @@ static bool vrend_link_separable_shader(struct vrend_sub_context *sub_ctx,
+ 
+    if (type == PIPE_SHADER_FRAGMENT && shader->sel->sinfo.num_outputs > 1) {
+       bool dual_src_linked = util_blend_state_is_dual(&sub_ctx->blend_state, 0);
+-      if (dual_src_linked) {
++      if (dual_src_linked && !vrend_emulates_dual_src_blend()) {
+          if (has_feature(feat_dual_src_blend)) {
+             if (!vrend_state.use_gles) {
+                glBindFragDataLocationIndexed(shader->program_id, 0, 0, "fsout_c0");
+@@ -2052,7 +2060,7 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
+ 
+    if (fs->sel->sinfo.num_outputs > 1) {
+       sprog->dual_src_linked = util_blend_state_is_dual(&sub_ctx->blend_state, 0);
+-      if (sprog->dual_src_linked) {
++      if (sprog->dual_src_linked && !vrend_emulates_dual_src_blend()) {
+          if (has_feature(feat_dual_src_blend)) {
+             if (!vrend_state.use_gles) {
+                glBindFragDataLocationIndexed(fs_id, 0, 0, "fsout_c0");
+@@ -3994,6 +4002,51 @@ static inline bool can_emulate_logicop(enum pipe_logicop op)
+    }
+ }
+ 
++static inline bool is_const_blend(int blend_factor)
++{
++   return (blend_factor == PIPE_BLENDFACTOR_CONST_COLOR ||
++           blend_factor == PIPE_BLENDFACTOR_CONST_ALPHA ||
++           blend_factor == PIPE_BLENDFACTOR_INV_CONST_COLOR ||
++           blend_factor == PIPE_BLENDFACTOR_INV_CONST_ALPHA);
++}
++
++static inline bool vrend_blends_dual_src_in_shader(struct vrend_sub_context *sub_ctx)
++{
++   return vrend_emulates_dual_src_blend() &&
++          sub_ctx->blend_state.rt[0].blend_enable &&
++          !sub_ctx->blend_state.logicop_enable &&
++          util_blend_state_is_dual(&sub_ctx->blend_state, 0) &&
++          sub_ctx->nr_cbufs > 0 && sub_ctx->surf[0] &&
++          !util_format_is_pure_integer(sub_ctx->surf[0]->format) &&
++          sub_ctx->shaders[PIPE_SHADER_FRAGMENT] &&
++          sub_ctx->shaders[PIPE_SHADER_FRAGMENT]->sinfo.num_outputs > 1;
++}
++
++static void vrend_fill_dual_src_key(struct vrend_sub_context *sub_ctx,
++                                    struct vrend_shader_key *key)
++{
++   const struct pipe_rt_blend_state *rt = &sub_ctx->blend_state.rt[0];
++   enum pipe_format format = sub_ctx->surf[0]->format;
++
++   const struct util_format_description *desc = util_format_description(format);
++   int channel = util_format_get_first_non_void_channel(format);
++
++   key->fs.dual_src_blend = 1;
++   key->fs.dual_src_clamp = channel >= 0 && desc->channel[channel].normalized &&
++                            desc->channel[channel].type == UTIL_FORMAT_TYPE_UNSIGNED;
++   key->fs.dual_src_dst_opaque = !vrend_format_is_emulated_alpha(format) &&
++                                 !util_format_has_alpha(format);
++   key->fs.dual_src_rgb_func = rt->rgb_func;
++   key->fs.dual_src_alpha_func = rt->alpha_func;
++   key->fs.dual_src_rgb_src = rt->rgb_src_factor;
++   key->fs.dual_src_rgb_dst = rt->rgb_dst_factor;
++   key->fs.dual_src_alpha_src = rt->alpha_src_factor;
++   key->fs.dual_src_alpha_dst = rt->alpha_dst_factor;
++   if (is_const_blend(rt->rgb_src_factor) || is_const_blend(rt->rgb_dst_factor) ||
++       is_const_blend(rt->alpha_src_factor) || is_const_blend(rt->alpha_dst_factor))
++      memcpy(key->fs.dual_src_const, sub_ctx->blend_color.color, sizeof(key->fs.dual_src_const));
++}
++
+ static inline void vrend_sync_shader_io(struct vrend_sub_context *sub_ctx,
+                                         struct vrend_shader_selector *sel,
+                                         struct vrend_shader_key *key)
+@@ -4061,6 +4114,8 @@ static inline void vrend_sync_shader_io(struct vrend_sub_context *sub_ctx,
+          key->fs.logicop_enabled = sub_ctx->blend_state.logicop_enable;
+          key->fs.logicop_func = sub_ctx->blend_state.logicop_func;
+       }
++      if (vrend_blends_dual_src_in_shader(sub_ctx))
++         vrend_fill_dual_src_key(sub_ctx, key);
+       int fs_prim_mode = sub_ctx->prim_mode; // inherit draw-call's mode
+ 
+       // Only use coord_replace if frag shader receives GL_POINTS
+@@ -6407,14 +6462,6 @@ static inline int conv_dst_blend(int blend_factor)
+    return blend_factor;
+ }
+ 
+-static inline bool is_const_blend(int blend_factor)
+-{
+-   return (blend_factor == PIPE_BLENDFACTOR_CONST_COLOR ||
+-           blend_factor == PIPE_BLENDFACTOR_CONST_ALPHA ||
+-           blend_factor == PIPE_BLENDFACTOR_INV_CONST_COLOR ||
+-           blend_factor == PIPE_BLENDFACTOR_INV_CONST_ALPHA);
+-}
+-
+ static void vrend_hw_emit_blend(struct vrend_sub_context *sub_ctx, struct pipe_blend_state *state)
+ {
+    bool logicop_changed = false;
+@@ -6451,7 +6498,9 @@ static void vrend_hw_emit_blend(struct vrend_sub_context *sub_ctx, struct pipe_b
+ 
+       for (i = 0; i < PIPE_MAX_COLOR_BUFS; i++) {
+ 
+-         if (state->rt[i].blend_enable) {
++         if (i == 0 && vrend_emulates_dual_src_blend() && util_blend_state_is_dual(state, 0)) {
++            glDisableIndexedEXT(GL_BLEND, i);
++         } else if (state->rt[i].blend_enable) {
+             bool dual_src = util_blend_state_is_dual(&sub_ctx->blend_state, i);
+             if (dual_src && !has_feature(feat_dual_src_blend)) {
+                virgl_error("Dual src blend requested but not supported for rt %d\n", i);
+@@ -6477,7 +6526,9 @@ static void vrend_hw_emit_blend(struct vrend_sub_context *sub_ctx, struct pipe_b
+          }
+       }
+    } else {
+-      if (state->rt[0].blend_enable) {
++      if (vrend_emulates_dual_src_blend() && util_blend_state_is_dual(state, 0)) {
++         glDisable(GL_BLEND);
++      } else if (state->rt[0].blend_enable) {
+          bool dual_src = util_blend_state_is_dual(&sub_ctx->blend_state, 0);
+          if (dual_src && !has_feature(feat_dual_src_blend)) {
+             virgl_error("Dual src blend requested but not supported for rt 0\n");
+@@ -10254,6 +10305,8 @@ void vrend_set_blend_color(struct vrend_context *ctx,
+                            struct pipe_blend_color *color)
+ {
+    ctx->sub->blend_color = *color;
++   if (vrend_emulates_dual_src_blend() && util_blend_state_is_dual(&ctx->sub->blend_state, 0))
++      ctx->sub->shader_dirty = true;
+    glBlendColor(color->color[0], color->color[1], color->color[2],
+                 color->color[3]);
+ }
+@@ -12350,6 +12403,8 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+    if (has_feature(feat_dual_src_blend)) {
+       glGetIntegerv(GL_MAX_DUAL_SOURCE_DRAW_BUFFERS, &max);
+       caps->v1.max_dual_source_render_targets = max;
++   } else if (vrend_emulates_dual_src_blend()) {
++      caps->v1.max_dual_source_render_targets = 1;
+    }
+ 
+    if (has_feature(feat_arb_or_gles_ext_texture_buffer)) {
+diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
+index 6a26fdf..cca1080 100644
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -1736,7 +1736,7 @@ iter_declaration(struct tgsi_iterate_context *iter,
+             ctx->outputs[i].type = get_type(ctx->key->fs.cbufs_signed_int_bitmask,
+                                             ctx->key->fs.cbufs_unsigned_int_bitmask,
+                                             ctx->outputs[i].sid);
+-            name_prefix = ctx->key->fs.logicop_enabled ? "fsout_tmp" : "fsout";
++            name_prefix = ctx->key->fs.logicop_enabled || ctx->key->fs.dual_src_blend ? "fsout_tmp" : "fsout";
+          } else {
+             if (ctx->glsl_ver_required < 140) {
+                ctx->outputs[i].glsl_no_index = true;
+@@ -2224,7 +2224,9 @@ static void emit_alpha_test(const struct dump_ctx *ctx,
+    case PIPE_FUNC_GREATER:
+    case PIPE_FUNC_NOTEQUAL:
+    case PIPE_FUNC_GEQUAL:
+-      snprintf(comp_buf, 128, "%s %s alpha_ref_val", "fsout_c0.w", atests[ctx->key->alpha_test]);
++      snprintf(comp_buf, 128, "%s %s alpha_ref_val",
++               ctx->key->fs.dual_src_blend ? "fsout_tmp_c0.w" : "fsout_c0.w",
++               atests[ctx->key->alpha_test]);
+       glsl_strbufs->required_sysval_uniform_decls |= BIT(UNIFORM_ALPHA_REF_VAL);
+       break;
+    default:
+@@ -2665,6 +2667,137 @@ static void emit_fragment_logicop(const struct dump_ctx *ctx,
+    }
+ }
+ 
++static void dual_src_factor(char *buf, size_t size, int factor, bool alpha,
++                            const float *constant)
++{
++   const char *part = alpha ? "a" : "rgb";
++   const char *type = alpha ? "float" : "vec3";
++   const char *invert = "";
++
++   switch (factor) {
++   case PIPE_BLENDFACTOR_INV_SRC_COLOR:
++   case PIPE_BLENDFACTOR_INV_SRC_ALPHA:
++   case PIPE_BLENDFACTOR_INV_DST_COLOR:
++   case PIPE_BLENDFACTOR_INV_DST_ALPHA:
++   case PIPE_BLENDFACTOR_INV_CONST_COLOR:
++   case PIPE_BLENDFACTOR_INV_CONST_ALPHA:
++   case PIPE_BLENDFACTOR_INV_SRC1_COLOR:
++   case PIPE_BLENDFACTOR_INV_SRC1_ALPHA:
++      invert = "1.0 - ";
++      break;
++   default:
++      break;
++   }
++
++   switch (factor) {
++   case PIPE_BLENDFACTOR_ONE:
++      snprintf(buf, size, "%s(1.0)", type);
++      break;
++   case PIPE_BLENDFACTOR_SRC_COLOR:
++   case PIPE_BLENDFACTOR_INV_SRC_COLOR:
++      snprintf(buf, size, "(%ssrc0.%s)", invert, part);
++      break;
++   case PIPE_BLENDFACTOR_SRC_ALPHA:
++   case PIPE_BLENDFACTOR_INV_SRC_ALPHA:
++      snprintf(buf, size, "%s(%ssrc0.a)", type, invert);
++      break;
++   case PIPE_BLENDFACTOR_SRC1_COLOR:
++   case PIPE_BLENDFACTOR_INV_SRC1_COLOR:
++      snprintf(buf, size, "(%ssrc1.%s)", invert, part);
++      break;
++   case PIPE_BLENDFACTOR_SRC1_ALPHA:
++   case PIPE_BLENDFACTOR_INV_SRC1_ALPHA:
++      snprintf(buf, size, "%s(%ssrc1.a)", type, invert);
++      break;
++   case PIPE_BLENDFACTOR_DST_COLOR:
++   case PIPE_BLENDFACTOR_INV_DST_COLOR:
++      snprintf(buf, size, "(%sdst.%s)", invert, part);
++      break;
++   case PIPE_BLENDFACTOR_DST_ALPHA:
++   case PIPE_BLENDFACTOR_INV_DST_ALPHA:
++      snprintf(buf, size, "%s(%sdst.a)", type, invert);
++      break;
++   case PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE:
++      if (alpha)
++         snprintf(buf, size, "1.0");
++      else
++         snprintf(buf, size, "vec3(min(src0.a, 1.0 - dst.a))");
++      break;
++   case PIPE_BLENDFACTOR_CONST_COLOR:
++   case PIPE_BLENDFACTOR_INV_CONST_COLOR:
++      if (alpha)
++         snprintf(buf, size, "(%s%f)", invert, constant[3]);
++      else
++         snprintf(buf, size, "(%svec3(%f, %f, %f))", invert,
++                  constant[0], constant[1], constant[2]);
++      break;
++   case PIPE_BLENDFACTOR_CONST_ALPHA:
++   case PIPE_BLENDFACTOR_INV_CONST_ALPHA:
++      snprintf(buf, size, "%s(%s%f)", type, invert, constant[3]);
++      break;
++   default:
++      snprintf(buf, size, "%s(0.0)", type);
++      break;
++   }
++}
++
++static void emit_dual_src_equation(struct vrend_glsl_strbufs *glsl_strbufs,
++                                   int func, int src_factor, int dst_factor,
++                                   bool alpha, const float *constant)
++{
++   const char *part = alpha ? "a" : "rgb";
++   char src[96], dst[96];
++
++   dual_src_factor(src, sizeof(src), src_factor, alpha, constant);
++   dual_src_factor(dst, sizeof(dst), dst_factor, alpha, constant);
++
++   switch (func) {
++   case PIPE_BLEND_MIN:
++   case PIPE_BLEND_MAX:
++      emit_buff(glsl_strbufs, "   res.%s = %s(src0.%s, dst.%s);\n", part,
++                func == PIPE_BLEND_MIN ? "min" : "max", part, part);
++      break;
++   case PIPE_BLEND_REVERSE_SUBTRACT:
++      emit_buff(glsl_strbufs, "   res.%s = dst.%s * %s - src0.%s * %s;\n",
++                part, part, dst, part, src);
++      break;
++   default:
++      emit_buff(glsl_strbufs, "   res.%s = src0.%s * %s %s dst.%s * %s;\n",
++                part, part, src, func == PIPE_BLEND_SUBTRACT ? "-" : "+", part, dst);
++      break;
++   }
++}
++
++/* Blends the two sources of the first color buffer in the shader, for hosts that
++ * can read the framebuffer there but have no dual source blending. The
++ * framebuffer holds what the later steps (swizzles) made of the colors, so what
++ * is read back has to be turned round first. */
++static void emit_dual_src_blend(const struct dump_ctx *ctx,
++                                struct vrend_glsl_strbufs *glsl_strbufs)
++{
++   const struct vrend_shader_key *key = ctx->key;
++
++   emit_buf(glsl_strbufs, "{\n   highp vec4 dst = fsout_c0;\n   highp vec4 res;\n");
++   if (key->fs.cbufs_are_a8_bitmask & 1)
++      emit_buf(glsl_strbufs, "   dst = vec4(0.0, 0.0, 0.0, dst.x);\n");
++   else if (key->fs.swizzle_output_rgb_to_bgr & 1)
++      emit_buf(glsl_strbufs, "   dst = dst.zyxw;\n");
++   if (key->fs.dual_src_dst_opaque)
++      emit_buf(glsl_strbufs, "   dst.a = 1.0;\n");
++
++   const char *fmt = key->fs.dual_src_clamp ? "   highp vec4 src%d = clamp(fsout_tmp_c%d, 0.0, 1.0);\n"
++                                            : "   highp vec4 src%d = fsout_tmp_c%d;\n";
++   for (int i = 0; i < 2; ++i)
++      emit_buff(glsl_strbufs, fmt, i, i);
++
++   emit_dual_src_equation(glsl_strbufs, key->fs.dual_src_rgb_func, key->fs.dual_src_rgb_src,
++                          key->fs.dual_src_rgb_dst, false, key->fs.dual_src_const);
++   emit_dual_src_equation(glsl_strbufs, key->fs.dual_src_alpha_func, key->fs.dual_src_alpha_src,
++                          key->fs.dual_src_alpha_dst, true, key->fs.dual_src_const);
++
++   emit_buf(glsl_strbufs, "   fsout_c0 = res;\n}\n");
++}
++
+ static void emit_cbuf_swizzle(const struct dump_ctx *ctx,
+                               struct vrend_glsl_strbufs *glsl_strbufs)
+ {
+@@ -2703,7 +2836,7 @@ static void handle_fragment_proc_exit(const struct dump_ctx *ctx,
+     if (ctx->key->pstipple_enabled)
+        emit_pstipple_pass(glsl_strbufs);
+ 
+-    if (ctx->key->fs.cbufs_are_a8_bitmask)
++    if (ctx->key->fs.cbufs_are_a8_bitmask && !ctx->key->fs.dual_src_blend)
+        emit_a8_swizzle(glsl_strbufs);
+ 
+     if (ctx->key->add_alpha_test)
+@@ -2713,6 +2846,12 @@ static void handle_fragment_proc_exit(const struct dump_ctx *ctx,
+     if (ctx->key->fs.logicop_enabled)
+        emit_fragment_logicop(ctx, glsl_strbufs);
+ 
++    if (ctx->key->fs.dual_src_blend) {
++       emit_dual_src_blend(ctx, glsl_strbufs);
++       if (ctx->key->fs.cbufs_are_a8_bitmask)
++          emit_a8_swizzle(glsl_strbufs);
++    }
++
+     if (ctx->key->fs.swizzle_output_rgb_to_bgr)
+        emit_cbuf_swizzle(ctx, glsl_strbufs);
+ 
+@@ -6246,6 +6385,10 @@ static void emit_header(const struct dump_ctx *ctx, struct vrend_glsl_strbufs *g
+             emit_ext(glsl_strbufs, "EXT_geometry_shader", "require");
+       }
+ 
++      if (ctx->key->fs.dual_src_blend && ctx->prog_type == TGSI_PROCESSOR_FRAGMENT &&
++          !(ctx->shader_req_bits & SHADER_REQ_FBFETCH))
++         emit_ext(glsl_strbufs, "EXT_shader_framebuffer_fetch", "require");
++
+       if (logiop_require_inout(ctx->key)) {
+          if (ctx->cfg->has_fbfetch_coherent)
+             emit_ext(glsl_strbufs, "EXT_shader_framebuffer_fetch", "require");
+@@ -7338,8 +7481,16 @@ static void emit_ios_fs(const struct dump_ctx *ctx,
+             emit_hdrf(glsl_strbufs, "out %s fsout_c%d;\n", type, i);
+       }
+    } else {
++      if (ctx->key->fs.dual_src_blend) {
++         emit_hdr(glsl_strbufs, "layout (location=0) inout highp vec4 fsout_c0;\n");
++         emit_hdr(glsl_strbufs, "vec4 fsout_tmp_c0;\nvec4 fsout_tmp_c1;\n");
++      }
++
+       for (i = 0; i < ctx->num_outputs; i++) {
+ 
++         if (ctx->key->fs.dual_src_blend && ctx->outputs[i].name == TGSI_SEMANTIC_COLOR)
++            continue;
++
+          if (!ctx->outputs[i].glsl_predefined_no_emit) {
+             char prefix[64] = "";
+ 
+diff --git a/src/vrend/vrend_shader.h b/src/vrend/vrend_shader.h
+index 7f5897b..b29ac08 100644
+--- a/src/vrend/vrend_shader.h
++++ b/src/vrend/vrend_shader.h
+@@ -203,6 +203,18 @@ struct vrend_shader_key {
+          uint32_t prim_is_points : 1;
+          uint32_t lower_left_origin : 1;
+          uint32_t available_color_in_bits : 4;
++         /* Dual source blending of the first color buffer, done in the shader
++          * by reading the framebuffer. */
++         uint32_t dual_src_blend : 1;
++         uint32_t dual_src_clamp : 1;
++         uint32_t dual_src_dst_opaque : 1;
++         uint32_t dual_src_rgb_func : 3;
++         uint32_t dual_src_alpha_func : 3;
++         uint8_t dual_src_rgb_src;
++         uint8_t dual_src_rgb_dst;
++         uint8_t dual_src_alpha_src;
++         uint8_t dual_src_alpha_dst;
++         float dual_src_const[4];
+       } fs;
+ 
+       struct {
+-- 
+2.50.1 (Apple Git-155)
+

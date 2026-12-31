@@ -1,0 +1,118 @@
+From d1c21845f044d99bc783286650abcab3bc195d44 Mon Sep 17 00:00:00 2001
+From: Simon Pham <simonpham.dn@gmail.com>
+Date: Fri, 1 Jan 2027 03:08:17 +0700
+Subject: [PATCH 2/4] vrend: do conditional rendering without help from GL
+
+GLES has occlusion queries but nothing that draws only if one passed. Read the
+query's result and skip the drawing instead. OpenGL 3.0 needs it.
+---
+ src/vrend/vrend_renderer.c | 37 ++++++++++++++++++++++++++++++++++---
+ 1 file changed, 34 insertions(+), 3 deletions(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 4bf88e0..6a89d1a 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -788,6 +788,8 @@ struct vrend_sub_context {
+ 
+    uint32_t cond_render_q_id;
+    GLenum cond_render_gl_mode;
++   /* Without conditional rendering in GL, as in GLES: nothing is drawn while this is set. */
++   bool cond_render_skip;
+ 
+    struct vrend_image_view image_views[PIPE_SHADER_TYPES][PIPE_MAX_SHADER_IMAGES];
+    uint32_t images_used_mask[PIPE_SHADER_TYPES];
+@@ -875,6 +877,12 @@ struct vrend_context {
+ 
+ static int get_glsl_version(void);
+ static void vrend_pause_render_condition(struct vrend_context *ctx, bool pause);
++
++static bool vrend_has_conditional_render(void)
++{
++   return has_feature(feat_gl_conditional_render) ||
++          has_feature(feat_nv_conditional_render);
++}
+ static void vrend_update_viewport_state(struct vrend_sub_context *sub_ctx);
+ static void vrend_update_scissor_state(struct vrend_sub_context *sub_ctx);
+ static void vrend_destroy_query_object(void *obj_ptr);
+@@ -4801,7 +4809,7 @@ void vrend_clear(struct vrend_context *ctx, unsigned buffers,
+    GLbitfield bits = 0;
+    struct vrend_sub_context *sub_ctx = ctx->sub;
+ 
+-   if (ctx->in_error)
++   if (ctx->in_error || sub_ctx->cond_render_skip)
+       return;
+ 
+    if (ctx->ctx_switch_pending)
+@@ -4919,6 +4927,9 @@ void vrend_clear_surface(struct vrend_context *ctx, uint32_t surf_handle,
+       return;
+    }
+ 
++   if (render_condition_enabled && sub_ctx->cond_render_skip)
++      return;
++
+    if (render_condition_enabled == false)
+       vrend_pause_render_condition(ctx, true);
+ 
+@@ -5899,6 +5910,9 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+    if (ctx->in_error)
+       return ENOTRECOVERABLE;
+ 
++   if (sub_ctx->cond_render_skip)
++      return 0;
++
+    if (info->instance_count && !has_feature(feat_draw_instance))
+       return EINVAL;
+ 
+@@ -11247,6 +11261,9 @@ void vrend_renderer_blit(struct vrend_context *ctx,
+       return;
+    }
+ 
++   if (info->render_condition_enable && ctx->sub->cond_render_skip)
++      return;
++
+    if (info->render_condition_enable == false)
+       vrend_pause_render_condition(ctx, true);
+ 
+@@ -11999,6 +12016,7 @@ void vrend_render_condition(struct vrend_context *ctx,
+       }
+       ctx->sub->cond_render_q_id = 0;
+       ctx->sub->cond_render_gl_mode = 0;
++      ctx->sub->cond_render_skip = false;
+       return;
+    }
+ 
+@@ -12027,6 +12045,18 @@ void vrend_render_condition(struct vrend_context *ctx,
+ 
+    ctx->sub->cond_render_q_id = q->id;
+    ctx->sub->cond_render_gl_mode = glmode;
++   if (!vrend_has_conditional_render()) {
++      /* Ask for the result, and wait for it only if the guest wants that. */
++      GLuint known = mode == PIPE_RENDER_COND_WAIT ||
++                     mode == PIPE_RENDER_COND_BY_REGION_WAIT;
++      GLuint passed = 1;
++      if (!known)
++         glGetQueryObjectuiv(q->id, GL_QUERY_RESULT_AVAILABLE_ARB, &known);
++      if (known)
++         glGetQueryObjectuiv(q->id, GL_QUERY_RESULT_ARB, &passed);
++      ctx->sub->cond_render_skip = !passed;
++      return;
++   }
+    if (has_feature(feat_gl_conditional_render))
+       glBeginConditionalRender(q->id, glmode);
+    else if (has_feature(feat_nv_conditional_render))
+@@ -12198,8 +12228,9 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+    if (epoxy_has_gl_extension("GL_ARB_vertex_type_10f_11f_11f_rev"))
+       set_format_bit(&caps->v1.vertexbuffer, VIRGL_FORMAT_R11G11B10_FLOAT);
+ 
+-   if (has_feature(feat_nv_conditional_render) ||
+-       has_feature(feat_gl_conditional_render))
++   /* GLES has none, but vrend_render_condition does without if there are queries. */
++   if (vrend_has_conditional_render() ||
++       has_feature(feat_occlusion_query_boolean))
+       caps->v1.bset.conditional_render = 1;
+ 
+    if (has_feature(feat_indep_blend))
+-- 
+2.50.1 (Apple Git-155)
+

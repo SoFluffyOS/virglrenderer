@@ -1,0 +1,66 @@
+From 5af51ffa474cf79e8803e5ce19bb290fbc1345f5 Mon Sep 17 00:00:00 2001
+From: Simon Pham <simonpham.dn@gmail.com>
+Date: Fri, 1 Jan 2027 03:08:17 +0700
+Subject: [PATCH 1/4] vrend: use the default EGL display where there is no GBM
+
+Android has EGL and no GBM, so the server had no way to make a context there.
+---
+ meson.build              |  2 +-
+ src/vrend/vrend_winsys.c | 13 ++++++++++++-
+ 2 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index 69c1bb8..8555d83 100644
+--- a/meson.build
++++ b/meson.build
+@@ -295,7 +295,7 @@ have_glx = false
+ 
+ if with_egl
+    if cc.has_header('epoxy/egl.h', dependencies: epoxy_dep) and epoxy_dep.get_variable(pkgconfig: 'epoxy_has_egl') == '1'
+-      if with_host_windows or with_host_darwin
++      if with_host_windows or with_host_darwin or host_machine.system() == 'android'
+          have_egl = true
+       else
+          if libdrm_dep.found()
+diff --git a/src/vrend/vrend_winsys.c b/src/vrend/vrend_winsys.c
+index d4c9b9e..46843b1 100644
+--- a/src/vrend/vrend_winsys.c
++++ b/src/vrend/vrend_winsys.c
+@@ -75,6 +75,15 @@ int vrend_winsys_init(uint32_t flags, int preferred_fd)
+          return -1;
+       }
+ 
++      use_context = CONTEXT_EGL;
++#elif defined(HAVE_EPOXY_EGL_H)
++      /* Without GBM, as on Android, there is only the default display. */
++      (void)preferred_fd;
++      egl = virgl_egl_init(EGL_DEFAULT_DISPLAY, flags & VIRGL_RENDERER_USE_SURFACELESS,
++                           flags & VIRGL_RENDERER_USE_GLES);
++      if (!egl)
++         return -1;
++
+       use_context = CONTEXT_EGL;
+ #else
+       (void)preferred_fd;
+@@ -98,15 +107,17 @@ int vrend_winsys_init(uint32_t flags, int preferred_fd)
+ 
+ void vrend_winsys_cleanup(void)
+ {
+-#ifdef ENABLE_GBM
++#ifdef HAVE_EPOXY_EGL_H
+    if (use_context == CONTEXT_EGL) {
+       virgl_egl_destroy(egl);
+       egl = NULL;
+       use_context = CONTEXT_NONE;
++#ifdef ENABLE_GBM
+       if (gbm) {
+          virgl_gbm_fini(gbm);
+          gbm = NULL;
+       }
++#endif
+    } else if (use_context == CONTEXT_EGL_EXTERNAL) {
+       free(egl);
+       egl = NULL;
+-- 
+2.50.1 (Apple Git-155)
+
